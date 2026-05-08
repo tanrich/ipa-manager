@@ -44,6 +44,7 @@ typedef NS_ENUM(NSInteger, VHDownloadType) {
 @class VideoHookManager;
 
 static void VideoHookUpdateProgressCircle(void);
+static void VideoHookStartRemotePoll(void);
 
 static BOOL VideoHookIsMainAppWindow(UIWindow *window) {
     if (!window || window.hidden || window.alpha < 0.01) return NO;
@@ -325,6 +326,7 @@ static NSString *VideoHookAllLogs(void) {
 - (void)pause;
 - (void)resume;
 - (void)cancel;
+- (void)retry;
 - (void)fetchRemoteFile;
 @end
 
@@ -381,6 +383,11 @@ static NSString *VideoHookAllLogs(void) {
     }
     [self cancelActiveNetworkTasks]; [self closeFileHandles]; [self cleanup]; [self notifyStateChange];
 }
+- (void)retry {
+    self.state = VHDownloadStateWaiting; self.progress = 0; self.errorMessage = nil;
+    self.remoteTaskId = nil; self.remoteStatus = nil; self.remoteFileReady = NO;
+    [self notifyStateChange]; [self start];
+}
 
 #pragma mark - Remote HLS
 
@@ -404,6 +411,7 @@ static NSString *VideoHookAllLogs(void) {
         s.remoteTaskId = taskId;
         VideoHookLog(@"HLS remote created id=%@ remoteId=%@", [s.taskId substringToIndex:8], taskId);
         [s notifyStateChange];
+        VideoHookStartRemotePoll();
     }];
 }
 
@@ -881,10 +889,8 @@ static __weak VideoActionSheet *_currentActionSheet = nil;
     [vc presentViewController:alert animated:YES completion:nil];
 }
 - (void)onShowPanel {
-    [self dismiss];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [NSClassFromString(@"VideoDownloadPanel") performSelector:@selector(show)];
-    });
+    [self removeFromSuperview]; _currentActionSheet = nil;
+    [NSClassFromString(@"VideoDownloadPanel") performSelector:@selector(show)];
 }
 - (void)showToast:(NSString *)text {
     UIWindow *w = [VideoActionSheet findKeyWindow]; if (!w) return;
@@ -899,13 +905,13 @@ static __weak VideoActionSheet *_currentActionSheet = nil;
     }];
 }
 - (void)animateIn {
-    [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         self.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.4];
         CGRect f = self.contentView.frame; f.origin.y = self.bounds.size.height - f.size.height; self.contentView.frame = f;
     } completion:nil];
 }
 - (void)dismiss {
-    [UIView animateWithDuration:0.25 animations:^{
+    [UIView animateWithDuration:0.15 animations:^{
         self.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0];
         CGRect f = self.contentView.frame; f.origin.y = self.bounds.size.height; self.contentView.frame = f;
     } completion:^(BOOL fin) { [self removeFromSuperview]; _currentActionSheet = nil; }];
@@ -917,6 +923,8 @@ static __weak VideoActionSheet *_currentActionSheet = nil;
 @interface VideoDownloadPanel : UIView <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UIView *contentView;
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) NSTimer *healthTimer;
 + (void)show;
 @end
 
@@ -934,7 +942,7 @@ static VideoDownloadPanel *_sharedPanel = nil;
     self.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismiss)];
     tap.delegate = (id<UIGestureRecognizerDelegate>)self; [self addGestureRecognizer:tap];
-    CGFloat W = self.bounds.size.width, H = self.bounds.size.height, panelH = H*0.6, bot = 0;
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height, panelH = H*0.45, bot = 0;
     if (@available(iOS 11.0, *)) bot = [VideoActionSheet findKeyWindow].safeAreaInsets.bottom;
     self.contentView = [[UIView alloc] initWithFrame:CGRectMake(0, H, W, panelH+bot)];
     self.contentView.backgroundColor = [UIColor colorWithRed:0.1 green:0.1 blue:0.12 alpha:1.0];
@@ -944,6 +952,12 @@ static VideoDownloadPanel *_sharedPanel = nil;
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 16, W-200, 24)];
     title.text = @"下载管理"; title.textColor = UIColor.whiteColor; title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     [self.contentView addSubview:title];
+    self.statusDot = [[UIView alloc] initWithFrame:CGRectMake(92, 23, 10, 10)];
+    self.statusDot.layer.cornerRadius = 5;
+    self.statusDot.backgroundColor = [UIColor colorWithWhite:0.4 alpha:1];
+    [self.contentView addSubview:self.statusDot];
+    [self checkServerHealth];
+    self.healthTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 target:self selector:@selector(checkServerHealth) userInfo:nil repeats:YES];
     UIButton *setBtn = [[UIButton alloc] initWithFrame:CGRectMake(W-172, 12, 56, 32)];
     [setBtn setTitle:@"设置" forState:UIControlStateNormal];
     [setBtn setTitleColor:[UIColor colorWithRed:0.4 green:0.8 blue:0.6 alpha:1] forState:UIControlStateNormal];
@@ -995,6 +1009,15 @@ static VideoDownloadPanel *_sharedPanel = nil;
     [vc presentViewController:alert animated:YES completion:nil];
 }
 - (void)onLogs { [VideoDownloadManager copyLogsToPasteboard]; [self showPanelToast:@"日志已复制"]; }
+- (void)checkServerHealth {
+    __weak typeof(self) ws = self;
+    [[VHRemoteServerManager shared] checkHealthWithCompletion:^(BOOL ok, NSString *info) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ws) return;
+            ws.statusDot.backgroundColor = ok ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:1] : [UIColor colorWithRed:0.9 green:0.3 blue:0.3 alpha:1];
+        });
+    }];
+}
 - (void)showPanelToast:(NSString *)text {
     UILabel *l = [[UILabel alloc] init]; l.text = text; l.textColor = UIColor.whiteColor;
     l.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.95]; l.textAlignment = NSTextAlignmentCenter;
@@ -1063,8 +1086,10 @@ static VideoDownloadPanel *_sharedPanel = nil;
         [cell.contentView addSubview:[self smallBtn:@"暂停" x:bx y:by tag:ip.row color:[UIColor colorWithRed:1.0 green:0.7 blue:0.2 alpha:1] sel:@selector(onPause:)]];
     } else if (task.state == VHDownloadStatePaused) {
         [cell.contentView addSubview:[self smallBtn:@"继续" x:bx y:by tag:ip.row color:[UIColor colorWithRed:0.3 green:0.7 blue:1.0 alpha:1] sel:@selector(onResume:)]];
+    } else if (task.state == VHDownloadStateError) {
+        [cell.contentView addSubview:[self smallBtn:@"重试" x:bx y:by tag:ip.row color:[UIColor colorWithRed:0.9 green:0.5 blue:0.2 alpha:1] sel:@selector(onRetry:)]];
     }
-    [cell.contentView addSubview:[self smallBtn:@"删除" x:bx y:by+34 tag:ip.row color:[UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:1] sel:@selector(onDelete:)]];
+    [cell.contentView addSubview:[self smallBtn:@"关闭" x:bx y:by+34 tag:ip.row color:[UIColor colorWithRed:0.5 green:0.5 blue:0.55 alpha:1] sel:@selector(onDelete:)]];
     return cell;
 }
 - (UIButton *)smallBtn:(NSString *)title x:(CGFloat)x y:(CGFloat)y tag:(NSInteger)tag color:(UIColor *)c sel:(SEL)sel {
@@ -1077,15 +1102,17 @@ static VideoDownloadPanel *_sharedPanel = nil;
 - (void)onPause:(UIButton *)b { NSArray *t = [VideoDownloadManager shared].tasks; if (b.tag < (NSInteger)t.count) [[VideoDownloadManager shared] pauseTask:[t[b.tag] taskId]]; }
 - (void)onResume:(UIButton *)b { NSArray *t = [VideoDownloadManager shared].tasks; if (b.tag < (NSInteger)t.count) [[VideoDownloadManager shared] resumeTask:[t[b.tag] taskId]]; }
 - (void)onDelete:(UIButton *)b { NSArray *t = [VideoDownloadManager shared].tasks; if (b.tag < (NSInteger)t.count) [[VideoDownloadManager shared] deleteTask:[t[b.tag] taskId]]; }
+- (void)onRetry:(UIButton *)b { NSArray *t = [VideoDownloadManager shared].tasks; if (b.tag < (NSInteger)t.count) [t[b.tag] retry]; }
 - (void)animateIn {
-    [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    [UIView animateWithDuration:0.08 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         self.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.4];
         CGRect f = self.contentView.frame; f.origin.y = self.bounds.size.height - f.size.height; self.contentView.frame = f;
     } completion:nil];
 }
 - (void)dismiss {
     [VideoDownloadManager shared].onTasksChanged = nil;
-    [UIView animateWithDuration:0.25 animations:^{
+    [self.healthTimer invalidate]; self.healthTimer = nil;
+    [UIView animateWithDuration:0.08 animations:^{
         self.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0]; CGRect f = self.contentView.frame; f.origin.y = self.bounds.size.height; self.contentView.frame = f;
     } completion:^(BOOL fin) { [self removeFromSuperview]; _sharedPanel = nil; }];
 }
@@ -1131,7 +1158,7 @@ static NSString *VideoHookURLFromAsset(AVAsset *asset) {
         }
         self.floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
         self.floatingButton.frame = CGRectMake(0, 0, 50, 50);
-        self.floatingButton.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.85];
+        self.floatingButton.backgroundColor = [UIColor colorWithRed:0.9 green:0.4 blue:0.4 alpha:0.85];
         self.floatingButton.layer.cornerRadius = 25;
         self.floatingButton.layer.shadowColor = UIColor.blackColor.CGColor;
         self.floatingButton.layer.shadowOffset = CGSizeMake(0, 2); self.floatingButton.layer.shadowOpacity = 0.3; self.floatingButton.layer.shadowRadius = 4;
@@ -1145,6 +1172,7 @@ static NSString *VideoHookURLFromAsset(AVAsset *asset) {
     });
 }
 - (void)onTap {
+    if (_sharedPanel) [_sharedPanel dismiss];
     [VideoActionSheet showWithURL:self.currentVideoURL];
 }
 - (void)onDrag:(UIPanGestureRecognizer *)g {
@@ -1165,9 +1193,22 @@ static NSString *VideoHookURLFromAsset(AVAsset *asset) {
         [self showFloatingButton]; if (!self.floatingButton) return;
         self.floatingButton.backgroundColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.85];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            self.floatingButton.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.85];
+            self.floatingButton.backgroundColor = [UIColor colorWithRed:0.4 green:0.8 blue:0.5 alpha:0.85];
         });
     });
+}
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"status"]) {
+        AVPlayerItem *item = (AVPlayerItem *)object;
+        NSInteger status = [change[NSKeyValueChangeNewKey] integerValue];
+        if (status == AVPlayerItemStatusReadyToPlay) {
+            VideoHookLog(@"[PlayerItem] status=ReadyToPlay url=%@", VideoHookURLFromAsset(item.asset));
+        } else if (status == AVPlayerItemStatusFailed) {
+            VideoHookLog(@"[PlayerItem] status=FAILED url=%@ error=%@", VideoHookURLFromAsset(item.asset), item.error);
+            if (item.error) VideoHookLog(@"[PlayerItem] errorDetail: domain=%@ code=%ld desc=%@ underlying=%@", item.error.domain, (long)item.error.code, item.error.localizedDescription, item.error.userInfo[NSUnderlyingErrorKey]);
+        }
+        @try { [object removeObserver:self forKeyPath:@"status" context:context]; } @catch(id e) {}
+    }
 }
 - (void)updateProgressCircle {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1240,22 +1281,68 @@ static NSString *VideoHookURLFromAsset(AVAsset *asset) {
 @end
 
 static void VideoHookUpdateProgressCircle(void) { [[VideoHookManager shared] updateProgressCircle]; }
+static void VideoHookStartRemotePoll(void) { [[VideoDownloadManager shared] startRemotePollIfNeeded]; }
 
 static void VideoHookCaptureURL(NSURL *url) { if (url.absoluteString.length) [[VideoHookManager shared] updateURL:url.absoluteString]; }
-static void VideoHookCapturePlayerItem(AVPlayerItem *item) { NSString *u = VideoHookURLFromAsset(item.asset); if (u.length) [[VideoHookManager shared] updateURL:u]; }
+
+static void VideoHookObserveItemStatus(AVPlayerItem *item) {
+    if (!item) return;
+    static void *kVHStatusCtx = &kVHStatusCtx;
+    [item addObserver:[VideoHookManager shared] forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:kVHStatusCtx];
+}
+
+static void VideoHookCapturePlayerItem(AVPlayerItem *item) {
+    NSString *u = VideoHookURLFromAsset(item.asset); if (u.length) [[VideoHookManager shared] updateURL:u];
+}
 
 static void (*original_replaceCurrentItem)(id, SEL, AVPlayerItem *);
-static void hooked_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) { original_replaceCurrentItem(self, _cmd, item); VideoHookCapturePlayerItem(item); }
+static void hooked_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    VideoHookLog(@"[Hook] replaceCurrentItemWithPlayerItem: item=%@ asset=%@", item, item.asset);
+    original_replaceCurrentItem(self, _cmd, item);
+    VideoHookCapturePlayerItem(item);
+    VideoHookObserveItemStatus(item);
+}
 static id (*original_playerInitWithItem)(id, SEL, AVPlayerItem *);
-static id hooked_playerInitWithItem(id self, SEL _cmd, AVPlayerItem *item) { id r = original_playerInitWithItem(self, _cmd, item); VideoHookCapturePlayerItem(item); return r; }
+static id hooked_playerInitWithItem(id self, SEL _cmd, AVPlayerItem *item) {
+    VideoHookLog(@"[Hook] AVPlayer initWithPlayerItem: item=%@ asset=%@", item, item.asset);
+    id r = original_playerInitWithItem(self, _cmd, item);
+    VideoHookLog(@"[Hook] AVPlayer initWithPlayerItem: result=%@", r);
+    VideoHookCapturePlayerItem(item);
+    VideoHookObserveItemStatus(item);
+    return r;
+}
 static id (*original_itemWithURL)(Class, SEL, NSURL *);
-static id hooked_itemWithURL(Class self, SEL _cmd, NSURL *url) { id r = original_itemWithURL(self, _cmd, url); VideoHookCaptureURL(url); return r; }
+static id hooked_itemWithURL(Class self, SEL _cmd, NSURL *url) {
+    VideoHookLog(@"[Hook] playerItemWithURL: %@", url.absoluteString);
+    id r = original_itemWithURL(self, _cmd, url);
+    VideoHookLog(@"[Hook] playerItemWithURL: result=%@", r);
+    VideoHookCaptureURL(url);
+    return r;
+}
 static id (*original_initWithURL)(id, SEL, NSURL *);
-static id hooked_initWithURL(id self, SEL _cmd, NSURL *url) { id r = original_initWithURL(self, _cmd, url); VideoHookCaptureURL(url); return r; }
+static id hooked_initWithURL(id self, SEL _cmd, NSURL *url) {
+    VideoHookLog(@"[Hook] initWithURL: %@", url.absoluteString);
+    id r = original_initWithURL(self, _cmd, url);
+    VideoHookLog(@"[Hook] initWithURL: result=%@", r);
+    VideoHookCaptureURL(url);
+    return r;
+}
 static id (*original_itemWithAsset)(Class, SEL, AVAsset *);
-static id hooked_itemWithAsset(Class self, SEL _cmd, AVAsset *asset) { id r = original_itemWithAsset(self, _cmd, asset); NSString *u = VideoHookURLFromAsset(asset); if (u.length) [[VideoHookManager shared] updateURL:u]; return r; }
+static id hooked_itemWithAsset(Class self, SEL _cmd, AVAsset *asset) {
+    VideoHookLog(@"[Hook] playerItemWithAsset: %@ class=%@", asset, NSStringFromClass([asset class]));
+    id r = original_itemWithAsset(self, _cmd, asset);
+    VideoHookLog(@"[Hook] playerItemWithAsset: result=%@", r);
+    NSString *u = VideoHookURLFromAsset(asset); if (u.length) [[VideoHookManager shared] updateURL:u];
+    VideoHookObserveItemStatus(r);
+    return r;
+}
 static id (*original_initWithAsset)(id, SEL, AVAsset *);
-static id hooked_initWithAsset(id self, SEL _cmd, AVAsset *asset) { id r = original_initWithAsset(self, _cmd, asset); NSString *u = VideoHookURLFromAsset(asset); if (u.length) [[VideoHookManager shared] updateURL:u]; return r; }
+static id hooked_initWithAsset(id self, SEL _cmd, AVAsset *asset) {
+    VideoHookLog(@"[Hook] initWithAsset: %@ class=%@", asset, NSStringFromClass([asset class]));
+    id r = original_initWithAsset(self, _cmd, asset);
+    VideoHookLog(@"[Hook] initWithAsset: result=%@", r);
+    return r;
+}
 
 static void VideoHookReplaceInstanceMethod(Class cls, SEL sel, IMP rep, void **orig) { Method m = class_getInstanceMethod(cls, sel); if (!m) return; *orig = (void *)method_getImplementation(m); method_setImplementation(m, rep); }
 static void VideoHookReplaceClassMethod(Class cls, SEL sel, IMP rep, void **orig) { Method m = class_getClassMethod(cls, sel); if (!m) return; *orig = (void *)method_getImplementation(m); method_setImplementation(m, rep); }
