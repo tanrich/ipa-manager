@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+packages/video-hook/build/
+
+# Demo files (large binaries)
+demo/
+
+# IDE / tools
+.codebuddy/
+
+# OS files
+.DS_Store
+*.swp
+
+# pnpm
+pnpm-debug.log*

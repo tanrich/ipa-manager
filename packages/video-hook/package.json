@@ -1,0 +1,9 @@
+{
+  "name": "@ipa-manager/video-hook",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "bash build-dylib.sh arm64",
+    "build:both": "bash build-dylib.sh both"
+  }
+}
